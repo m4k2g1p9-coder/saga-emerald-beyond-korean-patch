@@ -6,7 +6,7 @@ Every patched file is stored as a delta against its original (or, for new files,
 an optional base file found by --base-map prefix replacement). Nothing from the original
 game is copied into the package.
 """
-import argparse, hashlib, json, struct, zipfile, sys, time
+import argparse, hashlib, io, json, struct, zipfile, sys, time
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
 
@@ -14,7 +14,7 @@ B = 64
 
 def sha(b): return hashlib.sha256(b).hexdigest()
 
-def delta(src, tgt):
+def delta(src, tgt, B=B):
     idx = {}
     for off in range(0, len(src) - B + 1, B):
         idx.setdefault(src[off:off+B], off)
@@ -109,6 +109,51 @@ def unityfs_raw(data):
         out += unity_decompress(data[p:p+c], u, f & 63); p += c
     return bytes(out)
 
+C77 = 0x80000001
+
+def itps(b):
+    """Positions and lengths of the C77 streams of every ITP texture in a file (0 length: other encoding)."""
+    r = []; i = b.find(b"ITP\xffIHDR")
+    while i >= 0:
+        j = b.index(b"IDAT", i) + 16; m, n, packed, cap, size = struct.unpack_from("<5I", b, j)
+        r.append((j, 20 + packed if m == C77 else 0)); i = b.find(b"ITP\xffIHDR", i + 8)
+    return r
+
+def c77_raw(b, i):
+    m, n, packed, cap, size = struct.unpack_from("<5I", b, i); assert m == C77
+    q = i + 20; out = bytearray()
+    for _ in range(n):
+        count, usize, kind = struct.unpack_from("<III", b, q); q += 12; start = len(out); stop = q + count - 4
+        if kind == 0: out += b[q:stop]; q = stop
+        elif kind == 8:
+            while q < stop:
+                l = b[q]; x = b[q+1]; q += 2
+                if l:
+                    s = len(out) - x - 1; assert s >= start
+                    while l: c = out[s:s+l]; out += c; l -= len(c); s += len(c)
+                    out.append(b[q]); q += 1
+                else: out += b[q:q+x]; q += x
+        else: raise ValueError(kind)
+        assert q == stop and len(out) == start + usize
+    assert len(out) == size
+    return bytes(out)
+
+def c77_delta(job):
+    """Textures are compared decompressed; the installer re-compresses them with the same C77 encoder."""
+    o, n = Path(job[0]).read_bytes(), Path(job[1]).read_bytes(); a, b = itps(o), itps(n)
+    same = {o[i:i+k] for i, k in a if k}; new = [(i, k) for i, k in b if k and n[i:i+k] not in same]
+    keep = {n[i:i+k] for i, k in b if k}; old = [i for i, k in a if k and (len(a) != len(b) or o[i:i+k] not in keep)]
+    src = o + b"".join(c77_raw(o, i) for i in old); out = bytearray(); pos = 0; pack = []
+    for i, k in new:
+        r = c77_raw(n, i); out += n[pos:i]; pack.append((len(out), len(r))); out += r; pos = i + k
+    out = bytes(out + n[pos:]); d = delta(src, out); assert apply(src, d) == out
+    table = struct.pack("<I", len(old)) + struct.pack(f"<{len(old)}I", *old) + struct.pack("<I", len(pack)) + b"".join(struct.pack("<2I", *x) for x in pack)
+    lit = 0; p = 8
+    while p < len(d):
+        if d[p:p+1] == b"C": p += 9
+        else: l, = struct.unpack_from("<I", d, p + 1); lit += l; p += 5 + l
+    return d, table, sha(o), sha(n), len(n), lit
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--orig", type=Path, required=True)
@@ -123,6 +168,10 @@ def main():
     ap.add_argument("--base-map", action="append", default=[])
     ap.add_argument("--current", type=Path, help="current game folder; files equal to patched are fine")
     ap.add_argument("--blocks", type=Path, help="JSON {rel: [[offset, csize, usize, codec], ...]}: compressed blocks of the original to append, decompressed, to the delta base")
+    ap.add_argument("--c77", action="store_true", help="compare .itp/.it3 textures decompressed (Falcom C77)")
+    ap.add_argument("--ini", type=Path, help="JSON {file, section, key, value, restore, create: [lines], hint}: language setting written by the installer")
+    ap.add_argument("--prev", type=Path, action="append", default=[], help="released ZIP of an earlier version: its patched hashes let the installer update in place")
+    ap.add_argument("--jobs", type=int, default=10)
     a = ap.parse_args()
     extra = json.loads(a.blocks.read_text("utf-8")) if a.blocks else {}
     if a.files:
@@ -131,11 +180,23 @@ def main():
         rels = sorted(p.relative_to(a.patched).as_posix() for p in a.patched.rglob("*") if p.is_file())
     a.out.mkdir(parents=True, exist_ok=True)
     rows = []; total = 0
+    tex = [r for r in rels if a.c77 and r.endswith((".itp", ".it3")) and (a.orig / r).is_file()]
+    ex77 = ProcessPoolExecutor(a.jobs) if tex else None
+    order = sorted(tex, key=lambda r: -(a.patched / r).stat().st_size)
+    done77 = dict(zip(order, [ex77.submit(c77_delta, (str(a.orig / r), str(a.patched / r))) for r in order]))
     with zipfile.ZipFile(a.out / "data.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for i, rel in enumerate(rels):
             t0 = time.time()
+            if rel in done77:
+                d, table, base_sha, new_sha, n, lit = done77.pop(rel).result()
+                if base_sha == new_sha: print(f"[{i+1}/{len(rels)}] same {rel} (skipped)", flush=True); continue
+                entry = f"d/{i:05d}.bin"; blocks = f"b/{i:05d}.bin"
+                z.writestr(entry, d); z.writestr(blocks, table); total += len(d)
+                rows.append({"blocks": blocks, "file": rel, "kind": "replace", "base": rel, "base_sha256": base_sha, "transform": "c77", "base_raw_sha256": None, "patched_sha256": new_sha, "patched_size": n, "delta": entry})
+                print(f"[{i+1}/{len(rels)}] c77 {rel} {n} -> delta {len(d)} literal {lit}", flush=True); continue
             new = (a.patched / rel).read_bytes()
             o = a.orig / rel
+            if o.is_file() and o.read_bytes() == new: print(f"[{i+1}/{len(rels)}] same {rel} (skipped)", flush=True); continue
             base_rel = None; base_sha = None
             transform = None; raw_sha = None; blocks = None
             if o.is_file():
@@ -159,16 +220,41 @@ def main():
                         if base_path.is_file():
                             src = base_path.read_bytes(); base_rel = cand; base_sha = sha(src)
                         break
-            d = delta(src, new)
+                if not src and "/ja/" in rel and a.c77:
+                    cand = rel.replace("/ja/", "/", 1); base_path = a.orig / cand
+                    if not base_path.is_file() and a.current: base_path = a.current / cand
+                    if base_path.is_file(): src = base_path.read_bytes(); base_rel = cand; base_sha = sha(src)
+            extra_src = []
+            if a.c77 and kind == "replace" and rel.startswith("script/ja/"):   # the Japanese lines are also in the game's English script
+                x = "script/en/" + rel[10:]; xp = a.orig / x
+                if not xp.is_file() and a.current: xp = a.current / x
+                if xp.is_file(): e = xp.read_bytes(); src += e; transform = "join"; extra_src = [{"file": x, "sha256": sha(e)}]
+            d = delta(src, new, (8 if len(new) < 4 << 20 else 16) if a.c77 else B)
             assert apply(src, d) == new
             entry = f"d/{i:05d}.bin"
             z.writestr(entry, d)
-            rows.append({**({"blocks": blocks} if blocks else {}), "file": rel, "kind": kind, "base": base_rel, "base_sha256": base_sha if base_rel else None, "transform": transform, "base_raw_sha256": raw_sha,
+            rows.append({**({"blocks": blocks} if blocks else {}), **({"extra": extra_src} if extra_src else {}), "file": rel, "kind": kind, "base": base_rel, "base_sha256": base_sha if base_rel else None, "transform": transform, "base_raw_sha256": raw_sha,
                          "patched_sha256": sha(new), "patched_size": len(new), "delta": entry})
             total += len(d)
             print(f"[{i+1}/{len(rels)}] {kind} {rel} {len(new)} -> delta {len(d)} ({time.time()-t0:.1f}s)", flush=True)
+        for q in a.prev:
+            with zipfile.ZipFile(q) as oz, zipfile.ZipFile(io.BytesIO(oz.read("data.zip"))) as dz:
+                old = {f["file"]: f for f in json.loads(dz.read("manifest.json"))["files"]}
+            gone = [f for f in old if f not in {r["file"] for r in rows}]
+            assert not gone, f"files only in {q.name} would be left behind: {gone[:5]}"
+            for r in rows:
+                o = old.get(r["file"])
+                known = [h for h in [o["patched_sha256"], *o.get("prev", [])] if h != r["patched_sha256"]] if o else []   # 그 판이 알던 더 이전 판도 이어받는다
+                if not known: continue
+                assert r["kind"] == o["kind"] == "replace" and o["base_sha256"] == r["base_sha256"], r["file"]
+                for h in known:
+                    if h not in r.setdefault("prev", []): r["prev"].append(h)
+            new = [r["file"] for r in rows if r["file"] not in old]
+            if new: print(f"주의: {q.name}에 없던 파일 {len(new)}개가 늘었습니다. 그 판의 [원상복구]로는 이 파일들이 돌아가지 않습니다.", new[:5])
+            print("updates from", q.name, [r["file"] for r in rows if r.get("prev")][:10])
         manifest = {"name": a.name, "title": a.title, "detect": a.detect, "steam_dir": a.steam_dir,
                     "process": a.process, "format": "B4K1", "files": rows}
+        if a.ini: manifest["ini"] = json.loads(a.ini.read_text("utf-8"))
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
     print("files", len(rows), "delta bytes", total, "data.zip", (a.out / "data.zip").stat().st_size)
 
