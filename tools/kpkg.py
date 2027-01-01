@@ -171,6 +171,8 @@ def main():
     ap.add_argument("--c77", action="store_true", help="compare .itp/.it3 textures decompressed (Falcom C77)")
     ap.add_argument("--ini", type=Path, help="JSON {file, section, key, value, restore, create: [lines], hint}: language setting written by the installer")
     ap.add_argument("--prev", type=Path, action="append", default=[], help="released ZIP of an earlier version: its patched hashes let the installer update in place")
+    ap.add_argument("--backup", default="", help="backup folder name in the game folder (default _ko_patch_backup); use a new name when the game itself was updated")
+    ap.add_argument("--soft", action="append", default=[], help="REL=REASON: skip this file instead of stopping when its content is unknown (differs per store)")
     ap.add_argument("--jobs", type=int, default=10)
     a = ap.parse_args()
     extra = json.loads(a.blocks.read_text("utf-8")) if a.blocks else {}
@@ -254,6 +256,11 @@ def main():
             print("updates from", q.name, [r["file"] for r in rows if r.get("prev")][:10])
         manifest = {"name": a.name, "title": a.title, "detect": a.detect, "steam_dir": a.steam_dir,
                     "process": a.process, "format": "B4K1", "files": rows}
+        if a.backup: manifest["backup"] = a.backup
+        for x in a.soft:
+            rel, why = x.split("=", 1); hit = [r for r in rows if r["file"] == rel]
+            assert len(hit) == 1, x
+            hit[0]["soft"] = why
         if a.ini: manifest["ini"] = json.loads(a.ini.read_text("utf-8"))
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
     print("files", len(rows), "delta bytes", total, "data.zip", (a.out / "data.zip").stat().st_size)

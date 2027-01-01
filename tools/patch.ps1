@@ -15,7 +15,28 @@ public static class KoDelta {
     static void ReadFull(Stream s, byte[] b, int n) {
         int o = 0; while (o < n) { int r = s.Read(b, o, n - o); if (r <= 0) throw new IOException("delta truncated"); o += r; }
     }
-    public static void Apply(string basePath, Stream d, string outPath) {
+    // OAF 묶음(던전 시즈 3)용. 원본 끝(src.Length)부터의 복사 위치는 원본 안의 압축 자료를 푼 것(표: 위치, 압축 크기, 원래 크기, 방식 0=그대로 9=zlib)을 가리킨다.
+    static byte[] Extra(string basePath, Stream table) {
+        MemoryStream m = new MemoryStream();
+        using (FileStream f = new FileStream(basePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20)) {
+            byte[] e = new byte[16]; ReadFull(table, e, 4); int n = BitConverter.ToInt32(e, 0);
+            for (int i = 0; i < n; i++) {
+                ReadFull(table, e, 16);
+                long off = BitConverter.ToUInt32(e, 0); int c = BitConverter.ToInt32(e, 4), u = BitConverter.ToInt32(e, 8), codec = BitConverter.ToInt32(e, 12);
+                byte[] blk = new byte[c]; f.Position = off; ReadFull(f, blk, c);
+                if (codec == 9) {
+                    byte[] raw = new byte[u];
+                    using (System.IO.Compression.DeflateStream z = new System.IO.Compression.DeflateStream(new MemoryStream(blk, 2, c - 2), System.IO.Compression.CompressionMode.Decompress)) ReadFull(z, raw, u);
+                    blk = raw;
+                } else if (codec != 0 || c != u) throw new IOException("bad block table");
+                m.Write(blk, 0, u);
+            }
+        }
+        return m.ToArray();
+    }
+    public static void Apply(string basePath, Stream d, string outPath) { Run(basePath, null, d, outPath); }
+    public static void ApplyExtra(string basePath, Stream table, Stream d, string outPath) { Run(basePath, Extra(basePath, table), d, outPath); }
+    static void Run(string basePath, byte[] extra, Stream d, string outPath) {
         byte[] h = new byte[8]; ReadFull(d, h, 8);
         if (h[0] != 'B' || h[1] != '4' || h[2] != 'K' || h[3] != '1') throw new IOException("bad delta header");
         long expected = BitConverter.ToUInt32(h, 4);
@@ -30,6 +51,10 @@ public static class KoDelta {
                     if (op[0] == 'C') {
                         ReadFull(d, num, 8);
                         long off = BitConverter.ToUInt32(num, 0); len = BitConverter.ToUInt32(num, 4);
+                        if (extra != null && off >= src.Length) {
+                            if (off - src.Length + len > extra.Length) throw new IOException("copy outside blocks");
+                            o.Write(extra, (int)(off - src.Length), (int)len); continue;
+                        }
                         if (src == null || off + len > src.Length) throw new IOException("copy outside base");
                         src.Position = off;
                         while (len > 0) { int n = (int)Math.Min(buf.Length, len); ReadFull(src, buf, n); o.Write(buf, 0, n); len -= n; }
@@ -491,6 +516,11 @@ try {
         elseif ($f.kind -eq 'replace' -and $cur -eq $f.base_sha256) { $state = 'original' }
         elseif ($f.kind -eq 'add' -and $cur -eq $null) { $state = 'original' }
         elseif ($f.kind -eq 'replace' -and $f.PSObject.Properties['prev'] -and $cur -and @($f.prev) -contains $cur -and (Test-Path -LiteralPath $bak -PathType Leaf) -and (Get-Sha $bak) -eq $f.base_sha256) { $state = 'old' }   # 이전 판의 한글 파일. 백업한 원본으로 새 판을 만든다
+        if ($state -eq 'other' -and $f.PSObject.Properties['soft'] -and $f.soft) {   # 상점판마다 다를 수 있고 없어도 되는 파일. 모르는 내용이면 건드리지 않는다
+            Write-Host "  이 게임판에서는 건너뜁니다: $rel ($($f.soft))"
+            if ($Mode -eq 'Restore' -and (Test-Path -LiteralPath $bak -PathType Leaf)) { Remove-Item -LiteralPath $bak -Force }   # 게임이 업데이트한 파일이라 옛 원본은 쓸모가 없다
+            continue
+        }
         $plan += [pscustomobject]@{ f = $f; rel = $rel; target = $target; bak = $bak; cur = $cur; state = $state }
     }
     $nOrig = @($plan | Where-Object state -eq 'original').Count
@@ -555,10 +585,14 @@ try {
 
     # Install
     if ($other.Count) {
-        foreach ($p in $other) { Write-Host "  이 패치가 모르는 파일: $($p.rel)" }
+        foreach ($p in $other) {
+            Write-Host "  이 패치가 모르는 파일: $($p.rel)"
+            if ($p.cur) { Write-Host "    크기 $((Get-Item -LiteralPath $p.target -Force).Length), SHA-256 $($p.cur.Substring(0, 16))" } else { Write-Host '    파일이 없습니다.' }
+        }
         $lost = @($other | Where-Object { $_.cur -and $_.f.PSObject.Properties['prev'] -and @($_.f.prev) -contains $_.cur })
         if ($lost.Count) { throw "이전 판이 설치되어 있지만 원본 백업($backupName)이 없거나 내용이 다릅니다. 아무것도 바꾸지 않았습니다. Steam에서 '게임 파일 무결성 검사'로 원본을 되살린 뒤 다시 설치하세요." }
         if (Test-Path -LiteralPath $backup) { throw "설치가 중간에 끊겼거나, 설치한 뒤 바뀐 파일이 있습니다. 아무것도 바꾸지 않았습니다. 먼저 [원상복구]를 누른 뒤 다시 설치하세요. 그사이 게임이 업데이트됐다면 [원상복구] 대신 Steam의 '게임 파일 무결성 검사'를 하세요." }
+        if ($other.Count * 10 -le $plan.Count) { throw "게임 파일 $($plan.Count)개 가운데 $($other.Count)개만 원본과 다릅니다. 다른 한글패치나 모드가 바꿨거나 파일이 손상된 것으로 보입니다. 아무것도 바꾸지 않았습니다. Steam 라이브러리에서 게임 우클릭 > 속성 > 설치된 파일 > '게임 파일 무결성 검사'로 원본을 되살린 뒤 다시 설치하세요. (다른 스토어는 파일 검사·복구 기능을 쓰세요)" }
         throw "게임 버전이 다르거나 다른 모드가 적용된 파일이 있습니다. 아무것도 바꾸지 않았습니다. (게임 업데이트 뒤라면 패치도 새로 만들어야 합니다)"
     }
     $todo = @($plan | Where-Object { $_.state -eq 'original' -or $_.state -eq 'old' })
@@ -634,6 +668,9 @@ try {
                 try { [KoC77]::Build($base, $t, $s, $tmp) } finally { $t.Dispose(); $s.Dispose() }
             } elseif ($p.f.PSObject.Properties['transform'] -and $p.f.transform -eq 'gdat') {
                 try { [KoGdat]::Build($base, [string[]]$gx, $s, $tmp) } finally { $s.Dispose() }
+            } elseif ($p.f.PSObject.Properties['transform'] -and $p.f.transform -eq 'oaf') {
+                $t = $zip.GetEntry($p.f.blocks).Open()
+                try { [KoDelta]::ApplyExtra($base, $t, $s, $tmp) } finally { $t.Dispose(); $s.Dispose() }
             } elseif ($p.f.PSObject.Properties['transform'] -and $p.f.transform -eq 'xor') {
                 try { [KoXor]::Build($base, $s, $tmp) } finally { $s.Dispose() }
             } else {

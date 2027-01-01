@@ -8,7 +8,7 @@ SaGa Emerald Beyond 비공식 한글패치입니다.
 
 ## 받기
 
-- [SaGa-Emerald-Beyond-Korean-Patch-v1.10.zip](https://github.com/m4k2g1p9-coder/saga-emerald-beyond-korean-patch/releases/download/v1.10/SaGa-Emerald-Beyond-Korean-Patch-v1.10.zip)
+- [SaGa-Emerald-Beyond-Korean-Patch-v1.20.zip](https://github.com/m4k2g1p9-coder/saga-emerald-beyond-korean-patch/releases/download/v1.20/SaGa-Emerald-Beyond-Korean-Patch-v1.20.zip)
 
 [Releases](https://github.com/m4k2g1p9-coder/saga-emerald-beyond-korean-patch/releases)에서도 받을 수 있습니다.
 
